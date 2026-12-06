@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.car.autostart"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="28" />
+
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 保活相关：让系统在熄火清理时更倾向保留本应用 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 后台启动 Activity 的兜底（部分 ROM 需要） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 日志落到 /sdcard/carautostart.log，没 root 也能 adb shell cat 查看 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <!-- 自己车、离线应用：能给的都给了，少一层限制 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.GET_TASKS" />
+    <uses-permission android:name="android.permission.BROADCAST_STICKY" />
+    <!-- 查 A2DP（蓝牙媒体通道）连接状态：区分"蓝牙只连了通话"还是"真的在放媒体" -->
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+
+    <application
+        android:label="开机自启"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="开机自启"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <!-- 调试用：adb shell am broadcast -a com.car.autostart.START -->
+                <action android:name="com.car.autostart.START" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".StartReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.car.autostart.LAUNCH" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".WakeCheckReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.car.autostart.WAKE_CHECK" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 音乐桥接：接管桌面音乐条，显示网易云正在播放的歌。
+             和自启在同一个 App 里，开机/保活/巡检三条路径都会拉起它。 -->
+        <service
+            android:name=".BridgeService"
+            android:exported="true"
+            android:enabled="true" />
+
+        <!-- 媒体通知监听：需要在「通知使用权」里手动开启。
+             当前只记录各播放器的媒体通知（含是否有 MediaSession token），
+             为以后支持 QQ音乐/洛雪/汽水等做准备。 -->
+        <service
+            android:name=".MediaNotificationListener"
+            android:exported="true"
+            android:label="开机自启 · 媒体通知"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 保活用无障碍服务：不读屏、不操作界面，只为让进程常驻，
+             避免熄火后被 force-stop 清掉闹钟 -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="true"
+            android:label="开机自启保活"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+</manifest>

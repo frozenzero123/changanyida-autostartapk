@@ -83,6 +83,8 @@ public class BridgeService extends Service {
     private String lastTitle = null;
     private String lastArtist = null;
     private boolean lastFav = false;
+    /** 最近一次歌词行，去重用 */
+    private String lastLyric = "";
     private int lastState = -1;
     private int registeredMediaType = -1;   // 我们已注册的 mediaType
     private Handler progressHandler;
@@ -310,8 +312,11 @@ public class BridgeService extends Service {
             new Prefs(this).setLastMediaType(mt);
             new Prefs(this).addWrittenMt(mt);
             yielded = false;
-            // 分享版不含厂商 root 通道，无法写 Settings.Global.LAUNCHER_MEDIA_TYPE。
-            // 桌面仍会在我们推送后自动切到在线媒体槽，只是不会主动改全局类型。
+            // 只在"真在播"时把桌面媒体类型拨到在线媒体(0)。
+            // 暂停时别动它 —— 用户可能正在用蓝牙，拨成 0 会把蓝牙卡片顶掉。
+            if (isPlayingNow()) {
+                syncLauncherMediaType(mt);
+            }
             // 注册成功后立刻推一次，不等元数据变化
             mainHandler.postDelayed(new Runnable() {
                 @Override public void run() { pushSnapshot("registered"); }
@@ -386,17 +391,9 @@ public class BridgeService extends Service {
     private volatile boolean yielded = false;
 
     /**
-     * 让桌面全局的「当前媒体类型」跟随我们（在线媒体 = 0）。
-     *
-     * 为什么需要：这个值是桌面初始化时"先看哪个源"的依据。
-     * 用户连过蓝牙后它会停在 3，桌面每次重启都会先看蓝牙槽，
-     * 导致网易云明明在放却要等推送才切过来。
-     *
-     * 只在"我们真的接管"时同步成 0；蓝牙/未播放交给系统自己切，不主动干预。
-     */
-    /**
-     * 分享版不实现：写 Settings.Global.LAUNCHER_MEDIA_TYPE 需要厂商 root 通道。
-     * 这里保留空壳是为了让"真播放接管"的流程不必分支判断。
+     * 分享版不实现：写 Settings.Global.LAUNCHER_MEDIA_TYPE 需要厂商 root 通道，
+     * 本版本刻意不含任何 root/DM 代码。桌面在我们推送音乐数据后会自动切到在线媒体槽，
+     * 只是不会主动改写全局类型。保留空壳让"真播放接管"流程不必分支判断。
      */
     private void syncLauncherMediaType(int target) {
         // intentionally empty in share build
@@ -629,6 +626,42 @@ public class BridgeService extends Service {
     private final MediaController.Callback cb = new MediaController.Callback() {
         @Override public void onMetadataChanged(MediaMetadata metadata) { pushCurrentSong(); }
 
+        /**
+         * 网易云车机版播放时会通过 MediaSession.sendSessionEvent 广播实时歌词。
+         * 实车抓到的事件：
+         *   - 事件名 "get_lyric_action"，播放中每秒一次；
+         *   - bundle key "lyric" 是 String[3] = [上一行, 当前行, 下一行]，
+         *     例：[编曲 : 白静晨, 制作人 : 白静晨, For the sun] → 当前行取 [1]。
+         * 我们连着它的 MediaSession，直接收事件即可，不需要 root、不改网易云、不依赖桌面。
+         * 收到的当前行喂给 callbackStub.updateLyric()，桌面来拉 onGetLyric 时就能拿到。
+         */
+        @Override public void onSessionEvent(String event, android.os.Bundle extras) {
+            if (!"get_lyric_action".equals(event) || extras == null) {
+                return;
+            }
+            try {
+                String[] lines = extras.getStringArray("lyric");
+                // 三行窗口：网易云给的是 [上一行, 当前行, 下一行]。
+                // trim 后再判断，避免出现"整行都是空格"被当成有效歌词推上去。
+                String prev = lines != null && lines.length > 0 ? clean(lines[0]) : "";
+                String cur = lines != null && lines.length > 1 ? clean(lines[1]) : "";
+                String next = lines != null && lines.length > 2 ? clean(lines[2]) : "";
+                if (lines != null && lines.length == 1) cur = prev;
+                if (cur.length() == 0 && next.length() > 0) cur = next; // 首页 [1] 可能为空
+                if (next.equals(cur)) next = ""; // 兜底取了 next 时别重复
+
+                if (!cur.equals(lastLyric)) {
+                    lastLyric = cur;
+                    if (callbackStub != null) {
+                        callbackStub.updateLyric(buildLyricWindow(prev, cur, next));
+                    }
+                    logLyric("歌词: " + cur);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "歌词事件解析失败: " + t);
+            }
+        }
+
         @Override public void onPlaybackStateChanged(PlaybackState state) {
             pushCurrentState();
             // 「用户主动点播」是明确意图：这时如果还没占桌面音乐槽，补一次。
@@ -639,6 +672,11 @@ public class BridgeService extends Service {
                 mainHandler.post(new Runnable() {
                     @Override public void run() { takeOverCallback(true); }
                 });
+            }
+            // 暂停后恢复播放：桌面可能已把歌词 LiveData 清掉，而网易云下一行歌词
+            // 万一和 lastLyric 相同就会被去重吞掉 → 清掉去重标记，强制下一事件重推。
+            if (state != null && state.getState() == PlaybackState.STATE_PLAYING) {
+                lastLyric = "";
             }
         }
     };
@@ -657,8 +695,71 @@ public class BridgeService extends Service {
         lastTitle = title;
         lastArtist = artist;
         lastFav = fav;
+        // 换歌：清掉上一首残留的歌词和去重标记，否则新歌第一行若与旧歌末行相同会被吞掉，
+        // 桌面也会一直显示上一首的歌词。
+        lastLyric = "";
+        if (callbackStub != null) callbackStub.clearLyric();
         log("换歌: " + title + " - " + artist + " fav=" + fav);
         pushSnapshot("song");
+    }
+
+    /** 歌词行清洗：去首尾空白、把换行压成空格，避免纯空格/换行破坏 LRC 解析。 */
+    private static String clean(String s) {
+        if (s == null) return "";
+        return s.replace('\r', ' ').replace('\n', ' ').trim();
+    }
+
+    /**
+     * 把网易云给的 [上一行, 当前行, 下一行] 包成三行 LRC。
+     * 桌面的 DefaultLrcParser 会按 [mm:ss.xx] 解析、getLineNum 按进度选行。
+     * 大播放器能看到上下文三行；迷你条用时间戳 0 的那行（当前行）显示。
+     * 用递增的秒数让"当前行"排在第 0 行被选中。
+     */
+    private static String buildLyricWindow(String prev, String cur, String next) {
+        StringBuilder b = new StringBuilder();
+        // 当前行放第 0 行，时间 0，保证 getLineNum(0, list) 取到它
+        b.append("[00:00.00]").append(cur);
+        // 下一行给一个很大的时间，正常播放进度到不了 → 迷你条始终取第 0 行
+        if (next.length() > 0) b.append("\n[99:00.00]").append(next);
+        // 上一行给 98 分钟，排在 next 之后也一样不会被选中，只在大卡片显示
+        if (prev.length() > 0) b.append("\n[98:00.00]").append(prev);
+        return b.toString();
+    }
+
+    /** 歌词逐行日志只进 logcat，不写文件——听歌几十分钟会把当天日志冲掉。 */
+    private void logLyric(String s) {
+        Log.i(TAG, "[bridge] " + s);
+    }
+
+    /**
+     * 从完整 LRC 文本里取第一行有效歌词（作为 state_msg 缺失时的兜底）。
+     * 跳过 [00:12.34] 这类时间标签和空行。
+     */
+    private static String firstLyricLine(String lrc) {
+        if (lrc == null || lrc.length() == 0) {
+            return null;
+        }
+        String[] lines = lrc.split("\\r?\\n");
+        for (int i = 0; i < lines.length; i++) {
+            String s = lines[i].trim();
+            if (s.length() == 0) {
+                continue;
+            }
+            // 去掉 [mm:ss.xx] 时间标签，可能一行有多个
+            while (s.startsWith("[")) {
+                int end = s.indexOf(']');
+                if (end < 0) {
+                    break;
+                }
+                s = s.substring(end + 1).trim();
+            }
+            if (s.length() > 0 && !s.startsWith("[") && !s.startsWith("id:")
+                    && !s.startsWith("ar:") && !s.startsWith("ti:")
+                    && !s.startsWith("al:") && !s.startsWith("by:")) {
+                return s;
+            }
+        }
+        return null;
     }
 
     /** 网易云把红心状态写在 metadata 的 USER_RATING 里 */

@@ -72,6 +72,21 @@ public class MediaCallbackStub extends Binder {
     private Control control;
     private BeanProvider provider;
     private IBinder emitter;
+    /**
+     * 收歌词用的 emitter 集合。
+     * 关键（2026-12-18 实车定位）：桌面每次回调带来的 emitter 来源不同——
+     *   - KWMusicView 的 emitter：sendLyric 会解析 LRC、更新 MediaViewModel.onLyricLiveData，
+     *     迷你播放器就是从这条 LiveData 取字显示歌词的（唯一有效通道）；
+     *   - MediaRemoteServices$1 的 emitter：sendLyric 是空实现(return-void)，
+     *     code=14(每秒几次) 和部分 code=7 用的都是它；
+     *   - 蓝牙/电台/USB 等 View 的 emitter：sendLyric 也都是空实现。
+     * 光靠"最后收到的那个 emitter"会经常落到空实现上，歌词就被推进黑洞
+     * （表现：桥接日志有歌词，桌面迷你条一直显示"暂无歌词"）。
+     * 所以把见过的 emitter 全记住、逐个推；空实现无害，真的那个会更新 UI。
+     */
+    private final java.util.LinkedHashMap<IBinder, Long> lyricEmitters =
+            new java.util.LinkedHashMap<IBinder, Long>();
+    private static final int MAX_LYRIC_EMITTERS = 8;
     private volatile MediaMsgBean current;
     private volatile String currentLyric = "";
     /** 桌面实际来拉数据时用的 mediaType */
@@ -115,8 +130,69 @@ public class MediaCallbackStub extends Binder {
         this.current = bean;
     }
 
+    /** 记住一个可能收歌词的 emitter（自动去掉过老的） */
+    private void rememberLyricEmitter(IBinder em) {
+        if (em == null || !em.isBinderAlive()) return;
+        if (lyricEmitters.containsKey(em)) return;
+        if (lyricEmitters.size() >= MAX_LYRIC_EMITTERS) {
+            // 丢掉最早插入的那个
+            java.util.Iterator<IBinder> it = lyricEmitters.keySet().iterator();
+            if (it.hasNext()) it.next();
+            if (it.hasNext()) it.remove();
+        }
+        lyricEmitters.put(em, System.currentTimeMillis());
+    }
+
+    /** 歌词每行的流水日志只进 logcat，不落文件，避免几十分钟就把当天日志冲掉。
+     *  文件里只保留"首次成功推送"这一条，用来确认通道打通。 */
+    private static boolean lyricFirstPushLogged = false;
+
+    private static void logLyricLine(String s) {
+        Log.i(TAG, "[stub] " + s);
+    }
+
+    private static void logLyricOnce(String s) {
+        Log.i(TAG, "[stub] " + s);
+        if (lyricFirstPushLogged) return;
+        if (appCtx != null) {
+            LogFile.append(appCtx, "[stub] " + s);
+            lyricFirstPushLogged = true;
+        }
+    }
+
+    /** 换歌/重新播放时清掉桌面歌词，避免上一首的歌词残留到下首歌。 */
+    public synchronized void clearLyric() {
+        this.currentLyric = "";
+        if (lyricEmitters.isEmpty()) return;
+        int mt = desktopMediaType >= 0 ? desktopMediaType : mediaType;
+        for (IBinder em : lyricEmitters.keySet()) {
+            if (em.isBinderAlive()) sendLyric(em, mt, "");
+        }
+    }
+
     public synchronized void updateLyric(String lyric) {
         this.currentLyric = lyric == null ? "" : lyric;
+        // 桌面卡片不会主动来拉 onGetLyric，所以歌词变化时逐个 emitter 推。
+        // 其中只有 KWMusicView 那个会更新 LiveData，其余是空实现，无害。
+        if (lyricEmitters.isEmpty()) {
+            logLyricLine("推歌词跳过：还没有见过任何 emitter");
+            return;
+        }
+        int mt = desktopMediaType >= 0 ? desktopMediaType : mediaType;
+        logLyricLine("推歌词 mt=" + mt + " len=" + currentLyric.length()
+                + " emitters=" + lyricEmitters.size());
+        // 顺手清掉已死的 binder（桌面 View 重建后旧 binder 会失效），
+        // 避免每行歌词都白跑一次 IPC 并抛 DeadObjectException。
+        java.util.Iterator<IBinder> it = lyricEmitters.keySet().iterator();
+        while (it.hasNext()) {
+            IBinder em = it.next();
+            if (!em.isBinderAlive()) {
+                it.remove();
+                continue;
+            }
+            sendLyric(em, mt, currentLyric);
+        }
+        logLyricOnce("歌词通道已推送：mt=" + mt + " 当前行=" + currentLyric);
     }
 
     public synchronized boolean pushToDesktop() {        MediaMsgBean b = freshBean();
@@ -177,10 +253,15 @@ public class MediaCallbackStub extends Binder {
                         synchronized (this) {
                             emitter = em;
                             desktopMediaType = mt;
+                            rememberLyricEmitter(em);
                         }
                         MediaMsgBean fb = freshBean();
                         log("回推实时 bean ps=" + (fb == null ? -1 : fb.playStatus));
                         sendData(em, mt, fb);
+                        // 桌面可能是在歌词到达之后才来拉的，拉到就补一次当前行。
+                        if (currentLyric != null && currentLyric.length() > 0) {
+                            sendLyric(em, mt, currentLyric);
+                        }
                     }
                     break;
                 }
@@ -190,7 +271,10 @@ public class MediaCallbackStub extends Binder {
                     IBinder em = data.readStrongBinder();
                     log("onCurrentPlayAudioSource mt=" + mt);
                     if (em != null) {
-                        synchronized (this) { emitter = em; }
+                        synchronized (this) {
+                            emitter = em;
+                            rememberLyricEmitter(em);
+                        }
                     }
                     break;
                 }
@@ -235,7 +319,11 @@ public class MediaCallbackStub extends Binder {
                     int mt = data.readInt();
                     String id = data.readString();
                     IBinder em = data.readStrongBinder();
-                    if (em != null) sendLyric(em, mt, currentLyric);
+                    if (em != null) {
+                        // code=6 来自 KWMusicView，是歌词的正统通道，记住它的 emitter。
+                        synchronized (this) { rememberLyricEmitter(em); }
+                        sendLyric(em, mt, currentLyric);
+                    }
                     break;
                 }
                 case TX_ON_FAVOR: {
@@ -300,15 +388,34 @@ public class MediaCallbackStub extends Binder {
         }
     }
 
-    /** IEmitterInterface.sendLyric(int, String, String) 事务码 1 */
+    /**
+     * IEmitterInterface.sendLyric(int, String, String) 事务码 1。
+     *
+     * 2026-12-18 反编译确认（launcher classes3.dex）：
+     *   KWMusicView$1.sendLyric(int mt, String s1, String s2) 里
+     *     new KWMusicView$1$1(this, s2) → run() 把 s2 交给 MediaViewModel.sendLyric()
+     *     → onLyricLiveData → MiniPlayerView$6.onChanged 显示到迷你条。
+     *   即第二个 String 才是歌词正文；之前我们把歌词写在 s1、s2 传 ""，
+     *   桌面拿到的永远是空串 → 一直显示"暂无歌词"。两个槽都写歌词，兼容各 View。
+     *
+     * 还有一层：KWMusicView$1$1.run() 拿到 s2 后会走
+     *   DefaultLrcParser.parseLrcRows(s2) → LrcRow.createRows()（必须以 '[' 开头，
+     *   用 [mm:ss.xx] 取时间），再按播放进度 getLineNum() 取一行交给 LiveData。
+     *   所以传纯文本一行会被解析成 0 行、什么都不显示。这里把单行包成一条
+     *   时间戳为 0 的 LRC 行，保证一定能被选中并显示。
+     */
     private static void sendLyric(IBinder emitter, int mt, String lyric) {
+        String text = lyric == null ? "" : lyric;
+        if (text.length() > 0 && text.charAt(0) != '[') {
+            text = "[00:00.00]" + text.replace('\r', ' ').replace('\n', ' ');
+        }
         Parcel d = Parcel.obtain();
         Parcel r = Parcel.obtain();
         try {
             d.writeInterfaceToken(DESC_EMITTER);
             d.writeInt(mt);
-            d.writeString(lyric);
-            d.writeString("");
+            d.writeString(text); // s1：有的实现当 id 用，写歌词不冲突
+            d.writeString(text); // s2：KWMusicView/ProgramView 实际取的歌词正文
             emitter.transact(1, d, r, 0);
             r.readException();
         } catch (Throwable t) {
